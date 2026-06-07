@@ -91,6 +91,8 @@ const zhCNExtra = {
       fixedAccount: '指定账号',
       selectAccount: '请选择账号',
       personalOnly: '仅个人卖家',
+      purchaseLock: '是否锁单',
+      maxPurchaseLockPlaceholder: '不限',
       freeShipping: '是否包邮',
       newPublish: '新发布范围',
       region: '区域筛选（默认不填）',

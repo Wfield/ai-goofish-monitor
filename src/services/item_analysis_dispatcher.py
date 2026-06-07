@@ -76,7 +76,7 @@ class ItemAnalysisDispatcher:
         record["ai_analysis"] = await self._build_analysis_result(job, record)
         if await self._saver(record, job.keyword):
             self.completed_count += 1
-        await self._notify_if_recommended(item_data, record["ai_analysis"])
+        await self._notify_if_recommended(item_data, record["ai_analysis"], record)
 
     async def _load_seller_info(self, job: ItemAnalysisJob) -> dict:
         seller_info = {}
@@ -164,9 +164,13 @@ class ItemAnalysisDispatcher:
             except Exception as exc:
                 print(f"   [图片] 删除图片文件时出错: {exc}")
 
-    async def _notify_if_recommended(self, item_data: dict, analysis_result: dict) -> None:
+    async def _notify_if_recommended(self, item_data: dict, analysis_result: dict, record: dict) -> None:
         if not analysis_result.get("is_recommended"):
             return
+        # 将锁单时间注入 item_data，供通知消息使用
+        locked_at = record.get("_purchase_locked_at")
+        if locked_at:
+            item_data["_purchase_locked_at"] = locked_at
         try:
             await self._notifier(item_data, analysis_result.get("reason", "无"))
         except Exception as exc:

@@ -13,6 +13,8 @@
     "ai_prompt_criteria_file": "prompts/苹果watch_s10_criteria.txt",
     "account_state_file": "state/acc1.json",
     "free_shipping": true,
+    "purchase_lock": false,
+    "max_purchase_lock": null,
     "new_publish_option": "14天内",
     "region": "江苏/南京/全南京",
     "is_running": false

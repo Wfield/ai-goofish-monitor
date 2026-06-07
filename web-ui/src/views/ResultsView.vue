@@ -49,6 +49,11 @@ const selectedTaskLabel = computed(() => {
   return match.taskName || null
 })
 
+const lockedCount = computed(() => {
+  if (!results.value) return 0
+  return results.value.filter((item) => item._purchase_locked === true).length
+})
+
 const deleteConfirmText = computed(() => {
   return selectedTaskLabel.value
     ? t('results.filters.deleteDialogWithTask', { task: selectedTaskLabel.value })
@@ -155,7 +160,7 @@ async function handleSaveBlacklistRules() {
       @delete="openDeleteDialog"
     />
 
-    <ResultsInsightsPanel :insights="insights" :selected-task-label="selectedTaskLabel" />
+    <ResultsInsightsPanel :insights="insights" :selected-task-label="selectedTaskLabel" :locked-count="lockedCount" />
 
     <ResultsGrid :results="results" :is-loading="isLoading" @toggle-block="toggleItemBlock" />
 

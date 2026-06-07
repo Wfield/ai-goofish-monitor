@@ -4,14 +4,11 @@ from typing import Any, Awaitable, Callable, Optional
 
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
-from src.utils import log_time, random_sleep
-
-NEXT_PAGE_SELECTOR = (
-    "button[class*='search-pagination-arrow-container']"
-    ":has([class*='search-pagination-arrow-right'])"
-    ":not([disabled])"
+from src.selectors import (
+    NEXT_PAGE_BUTTON as NEXT_PAGE_SELECTOR,
+    SEARCH_RESULTS_API_FRAGMENT,
 )
-SEARCH_RESULTS_API_FRAGMENT = "/h5/mtop.taobao.idlemtopsearch.pc.search/1.0/"
+from src.utils import log_time, random_sleep
 PAGE_REQUEST_TIMEOUT_MS = 20_000
 PAGE_CLICK_TIMEOUT_MS = 10_000
 PAGE_RETRY_DELAY_SECONDS = 5

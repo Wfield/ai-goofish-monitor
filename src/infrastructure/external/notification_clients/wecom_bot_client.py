@@ -26,6 +26,8 @@ class WeComBotClient(NotificationClient):
         message = self._build_message(product_data, reason)
         markdown_lines = [f"## {message.notification_title}", ""]
         markdown_lines.append(f"- 价格: {message.price}")
+        if message.locked_at:
+            markdown_lines.append(f"- 锁单时间: {message.locked_at}")
         markdown_lines.append(f"- 原因: {message.reason}")
         if message.mobile_link:
             markdown_lines.append(f"- 手机端链接: [{message.mobile_link}]({message.mobile_link})")

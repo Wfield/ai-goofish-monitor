@@ -109,6 +109,8 @@ watch(() => [props.mode, props.initialData, props.defaultValues, props.defaultAc
         AUTO_ACCOUNT_VALUE,
       analyze_images: defaultValues.analyze_images ?? props.initialData.analyze_images ?? true,
       free_shipping: defaultValues.free_shipping ?? props.initialData.free_shipping ?? true,
+      purchase_lock: defaultValues.purchase_lock ?? props.initialData.purchase_lock ?? false,
+      max_purchase_lock: defaultValues.max_purchase_lock ?? props.initialData.max_purchase_lock ?? undefined,
       new_publish_option:
         defaultValues.new_publish_option || props.initialData.new_publish_option || '__none__',
       region: defaultValues.region || props.initialData.region || '',
@@ -132,6 +134,8 @@ watch(() => [props.mode, props.initialData, props.defaultValues, props.defaultAc
       account_strategy: props.defaultAccount ? 'fixed' : 'auto',
       account_state_file: props.defaultAccount || AUTO_ACCOUNT_VALUE,
       free_shipping: true,
+      purchase_lock: false,
+      max_purchase_lock: undefined,
       new_publish_option: '__none__',
       region: '',
       decision_mode: 'ai',
@@ -403,6 +407,22 @@ function handleSubmit() {
         <Label for="personal-only" class="sm:text-right">{{ t('tasks.form.personalOnly') }}</Label>
         <div class="sm:col-span-3">
           <Switch id="personal-only" v-model="form.personal_only" />
+        </div>
+      </div>
+      <div class="grid gap-2 sm:grid-cols-4 sm:items-center sm:gap-4">
+      <Label for="purchase-lock" class="sm:text-right">{{ t('tasks.form.purchaseLock') }}</Label>
+        <div class="sm:col-span-3 flex items-center gap-4">
+          <Switch id="purchase-lock" v-model="form.purchase_lock" />
+          <template v-if="form.purchase_lock">
+            <Input
+              id="max-purchase-lock"
+              v-model="form.max_purchase_lock"
+              type="number"
+              min="1"
+              class="w-28"
+              :placeholder="t('tasks.form.maxPurchaseLockPlaceholder')"
+            />
+          </template>
         </div>
       </div>
       <div class="grid gap-2 sm:grid-cols-4 sm:items-center sm:gap-4">

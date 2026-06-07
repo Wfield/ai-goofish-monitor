@@ -49,6 +49,25 @@ const hiddenLabel = computed(() => {
   return t('results.card.hidden')
 })
 
+const lockDelay = computed(() => {
+  const lockedAt = props.item._purchase_locked_at
+  const publishTime = info.发布时间
+  if (!lockedAt || !publishTime) return ''
+  const lockedDate = new Date(lockedAt)
+  const publishDate = new Date(publishTime.replace(' ', 'T'))
+  if (isNaN(lockedDate.getTime()) || isNaN(publishDate.getTime())) return ''
+  const diffMs = lockedDate.getTime() - publishDate.getTime()
+  if (diffMs < 0) return ''
+  const diffMin = Math.floor(diffMs / 60000)
+  if (diffMin < 60) return t('results.card.lockDelayMin', { min: diffMin })
+  const diffHour = Math.floor(diffMin / 60)
+  const remainMin = diffMin % 60
+  if (diffHour < 24) return t('results.card.lockDelayHour', { hour: diffHour, min: remainMin })
+  const diffDay = Math.floor(diffHour / 24)
+  const remainHour = diffHour % 24
+  return t('results.card.lockDelayDay', { day: diffDay, hour: remainHour })
+})
+
 const expanded = ref(false)
 </script>
 
@@ -72,6 +91,9 @@ const expanded = ref(false)
       <div class="absolute top-3 left-3 flex gap-2">
         <Badge v-if="isRecommended && !isHidden" variant="default" class="bg-emerald-500/90 backdrop-blur-md border-none shadow-sm">
           {{ t('results.card.curated') }}
+        </Badge>
+        <Badge v-if="props.item._purchase_locked && !isHidden" variant="default" class="bg-amber-500/90 backdrop-blur-md border-none shadow-sm">
+          {{ t('results.card.locked') }}<template v-if="lockDelay"> · {{ lockDelay }}</template>
         </Badge>
         <Badge v-if="isRuleHidden" variant="secondary" class="bg-slate-900/75 text-white border-none backdrop-blur-md shadow-sm">
           {{ t('results.card.blacklisted') }}

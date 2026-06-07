@@ -17,6 +17,8 @@ export interface Task {
   ai_prompt_criteria_file: string;
   account_state_file?: string | null;
   account_strategy: 'auto' | 'fixed' | 'rotate';
+  purchase_lock?: boolean;
+  max_purchase_lock?: number | null;
   free_shipping?: boolean;
   new_publish_option?: string | null;
   region?: string | null;
@@ -69,6 +71,8 @@ export interface TaskGenerateRequest {
   account_state_file?: string | null;
   account_strategy?: 'auto' | 'fixed' | 'rotate';
   free_shipping?: boolean;
+  purchase_lock?: boolean;
+  max_purchase_lock?: number | null;
   new_publish_option?: string | null;
   region?: string | null;
   decision_mode?: 'ai' | 'keyword';

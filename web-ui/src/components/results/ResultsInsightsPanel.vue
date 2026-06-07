@@ -8,6 +8,7 @@ import { formatDateTime } from '@/i18n'
 const props = defineProps<{
   insights: ResultInsights | null
   selectedTaskLabel?: string | null
+  lockedCount?: number
 }>()
 const { t } = useI18n()
 
@@ -77,6 +78,15 @@ const latestSnapshotText = computed(() => {
       </div>
 
       <div class="space-y-4">
+        <div class="rounded-[28px] border border-amber-200 bg-gradient-to-br from-amber-500 to-orange-600 p-6 text-white shadow-[0_16px_40px_rgba(245,158,11,0.22)]">
+          <p class="text-xs uppercase tracking-[0.24em] text-white/70">{{ t('results.insights.lockedTitle') }}</p >
+          <p class="mt-4 text-3xl font-semibold">
+            {{ t('results.insights.lockedCount', { count: props.lockedCount }) }}
+          </p >
+          <p class="mt-2 text-sm leading-6 text-white/80">
+            {{ t('results.insights.lockedDesc') }}
+          </p >
+        </div>
         <div class="rounded-[28px] border border-primary/10 bg-gradient-to-br from-primary to-sky-700 p-6 text-primary-foreground shadow-[0_16px_40px_rgba(37,99,235,0.22)]">
           <p class="text-xs uppercase tracking-[0.24em] text-primary-foreground/70">Trend Reading</p>
           <p class="mt-4 text-3xl font-semibold">

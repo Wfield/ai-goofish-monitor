@@ -105,4 +105,6 @@ export interface ResultItem {
   _effective_hidden?: boolean;
   _hidden_reason?: 'manual' | 'rule' | 'expired' | null;
   _matched_blacklist_keywords?: string[];
+  _purchase_locked?: boolean;
+  _purchase_locked_at?: string;
 }

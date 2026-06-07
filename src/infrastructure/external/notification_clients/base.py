@@ -19,6 +19,7 @@ class NotificationMessage:
     notification_title: str
     content: str
     image_url: str | None
+    locked_at: str | None = None
 
 
 class NotificationClient(ABC):
@@ -59,10 +60,22 @@ class NotificationClient(ABC):
         if self._pcurl_to_mobile and desktop_link and desktop_link != "#":
             mobile_link = convert_goofish_link(desktop_link)
 
+        locked_at_raw = product_data.get('_purchase_locked_at')
+        locked_at_text = ""
+        if locked_at_raw:
+            try:
+                from datetime import datetime as _dt
+                locked_dt = _dt.fromisoformat(locked_at_raw)
+                locked_at_text = locked_dt.strftime("%Y年%m月%d日 %H:%M")
+            except Exception:
+                locked_at_text = locked_at_raw
+
         content_lines = [
             f"价格: {price}",
-            f"原因: {reason}",
         ]
+        if locked_at_text:
+            content_lines.append(f"锁单时间: {locked_at_text}")
+        content_lines.append(f"原因: {reason}")
         if mobile_link:
             content_lines.append(f"手机端链接: {mobile_link}")
             content_lines.append(f"电脑端链接: {desktop_link}")
@@ -88,4 +101,5 @@ class NotificationClient(ABC):
             notification_title=notification_title,
             content="\n".join(content_lines),
             image_url=main_image,
+            locked_at=locked_at_text or None,
         )

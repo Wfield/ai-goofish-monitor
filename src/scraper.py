@@ -4,7 +4,6 @@ import os
 import random
 from datetime import datetime
 from typing import Optional
-from urllib.parse import urlencode
 
 from playwright.async_api import (
     Response,
@@ -27,12 +26,32 @@ from src.config import (
     SKIP_AI_ANALYSIS,
     STATE_FILE,
 )
+from src.page_actions import (
+    LoginRequiredError,
+    RiskControlError,
+    apply_all_filters,
+    check_risk_control_dialogs,
+    close_ad_popup,
+    inject_anti_detect_script,
+    navigate_to_search,
+    save_screenshot,
+    simulate_homepage_visit,
+    _is_login_url,
+)
+from src.purchase_actions import execute_purchase_flow
 from src.parsers import (
     _parse_search_results_json,
     _parse_user_items_data,
     calculate_reputation_from_ratings,
     parse_ratings_data,
     parse_user_head_data,
+)
+from src.selectors import (
+    USER_HEAD_API_FRAGMENT,
+    USER_ITEMS_API_FRAGMENT,
+    USER_PROFILE_URL_TEMPLATE,
+    USER_RATING_TAB_XPATH,
+    USER_RATINGS_API_FRAGMENT,
 )
 from src.utils import (
     format_registration_days,
@@ -62,24 +81,9 @@ from src.services.search_pagination import (
     is_search_results_response,
 )
 
-
-class RiskControlError(Exception):
-    pass
-
-
-class LoginRequiredError(Exception):
-    """Raised when Goofish redirects to the passport/mini_login flow."""
-
-
 FAILURE_GUARD = FailureGuard()
 EDGE_DOCKER_WARNING_PRINTED = False
 
-
-def _is_login_url(url: str) -> bool:
-    if not url:
-        return False
-    lowered = url.lower()
-    return "passport.goofish.com" in lowered or "mini_login" in lowered
 
 
 def _resolve_browser_channel() -> str:
@@ -162,6 +166,26 @@ async def _notify_task_failure(
         await send_ntfy_notification(product_data, notify_reason)
     except Exception as e:
         print(f"发送任务异常通知失败: {e}")
+
+
+async def _send_ntfy_alert(title: str, body: str) -> None:
+    """通过已配置的 Ntfy 直接发送告警（不走 FailureGuard）。"""
+    from src.services.notification_config_service import load_notification_settings
+    from src.infrastructure.external.notification_clients.ntfy_client import NtfyClient
+
+    try:
+        settings = load_notification_settings()
+        client = NtfyClient(settings.ntfy_topic_url)
+        if not client.is_enabled():
+            print("[告警] Ntfy 未配置，跳过告警通知。")
+            return
+        await client.send(
+            {"商品标题": title, "当前售价": "N/A", "商品链接": "#"},
+            body,
+        )
+        print(f"[告警] Ntfy 通知已发送: {title}")
+    except Exception as exc:
+        print(f"[告警] Ntfy 发送失败: {exc}")
 
 
 def _as_bool(value, default: bool = False) -> bool:
@@ -355,7 +379,7 @@ async def scrape_user_profile(context, user_id: str) -> dict:
     async def handle_response(response: Response):
         # 捕获头部摘要API
         if (
-            "mtop.idle.web.user.page.head" in response.url
+            USER_HEAD_API_FRAGMENT in response.url
             and not head_api_future.done()
         ):
             try:
@@ -366,7 +390,7 @@ async def scrape_user_profile(context, user_id: str) -> dict:
                     head_api_future.set_exception(e)
 
         # 捕获商品列表API
-        elif "mtop.idle.web.xyh.item.list" in response.url:
+        elif USER_ITEMS_API_FRAGMENT in response.url:
             try:
                 data = await response.json()
                 all_items.extend(data.get("data", {}).get("cardList", []))
@@ -377,7 +401,7 @@ async def scrape_user_profile(context, user_id: str) -> dict:
                 stop_item_scrolling.set()
 
         # 捕获评价列表API
-        elif "mtop.idle.web.trade.rate.list" in response.url:
+        elif USER_RATINGS_API_FRAGMENT in response.url:
             try:
                 data = await response.json()
                 all_ratings.extend(data.get("data", {}).get("cardList", []))
@@ -392,7 +416,7 @@ async def scrape_user_profile(context, user_id: str) -> dict:
     try:
         # --- 任务1: 导航并采集头部信息 ---
         await page.goto(
-            f"https://www.goofish.com/personal?userId={user_id}",
+            USER_PROFILE_URL_TEMPLATE.format(user_id=user_id),
             wait_until="domcontentloaded",
             timeout=20000,
         )
@@ -413,7 +437,7 @@ async def scrape_user_profile(context, user_id: str) -> dict:
 
         # --- 任务3: 点击并采集所有评价 ---
         print("      [采集阶段] 开始采集该用户的评价列表...")
-        rating_tab_locator = page.locator("//div[text()='信用及评价']/ancestor::li")
+        rating_tab_locator = page.locator(USER_RATING_TAB_XPATH)
         if await rating_tab_locator.count() > 0:
             await rating_tab_locator.click()
             await random_sleep(3, 5)  # 等待第一页评价API完成
@@ -459,6 +483,8 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
         decision_mode = "ai"
     keyword_rules = task_config.get("keyword_rules") or []
     free_shipping = task_config.get("free_shipping", False)
+    purchase_lock_enabled = task_config.get("purchase_lock", False)
+    max_purchase_lock = task_config.get("max_purchase_lock")
     raw_new_publish = task_config.get("new_publish_option") or ""
     new_publish_option = raw_new_publish.strip()
     if new_publish_option == "__none__":
@@ -535,8 +561,9 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
         picked = proxy_pool.pick_random()
         return picked or selected_proxy
 
-    async def _run_scrape_attempt(state_file: str, proxy_server: Optional[str]) -> int:
+    async def _run_scrape_attempt(state_file: str, proxy_server: Optional[str]) -> tuple[int, int]:
         processed_item_count = 0
+        locked_item_count = 0
         stop_scraping = False
 
         if not os.path.exists(state_file):
@@ -607,311 +634,37 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
                 saver=save_to_jsonl,
             )
 
-            # 增强反检测脚本（模拟真实移动设备）
-            await context.add_init_script("""
-                // 移除webdriver标识
-                Object.defineProperty(navigator, 'webdriver', {get: () => undefined});
-
-                // 模拟真实移动设备的navigator属性
-                Object.defineProperty(navigator, 'plugins', {get: () => [1, 2, 3, 4, 5]});
-                Object.defineProperty(navigator, 'languages', {get: () => ['zh-CN', 'zh', 'en-US', 'en']});
-
-                // 添加chrome对象
-                window.chrome = {runtime: {}, loadTimes: function() {}, csi: function() {}};
-
-                // 模拟触摸支持
-                Object.defineProperty(navigator, 'maxTouchPoints', {get: () => 5});
-
-                // 覆盖permissions查询（避免暴露自动化）
-                const originalQuery = window.navigator.permissions.query;
-                window.navigator.permissions.query = (parameters) => (
-                    parameters.name === 'notifications' ?
-                        Promise.resolve({state: Notification.permission}) :
-                        originalQuery(parameters)
-                );
-            """)
+            await inject_anti_detect_script(context)
 
             page = await context.new_page()
 
             try:
-                # 步骤 0 - 模拟真实用户：先访问首页（重要的反检测措施）
-                log_time("步骤 0 - 模拟真实用户访问首页...")
-                await page.goto(
-                    "https://www.goofish.com/",
-                    wait_until="domcontentloaded",
-                    timeout=30000,
+                # 步骤 0 - 模拟真实用户访问首页
+                await simulate_homepage_visit(page)
+
+                # 步骤 1 - 导航到搜索结果页
+                initial_response, _search_url = await navigate_to_search(
+                    page, keyword, is_search_results_response
                 )
-                log_time("[反爬] 在首页停留，模拟浏览...")
-                await random_sleep(1, 2)
 
-                # 模拟随机滚动（移动设备的触摸滚动）
-                await page.evaluate("window.scrollBy(0, Math.random() * 500 + 200)")
-                await random_sleep(1, 2)
+                # 检查反爬验证弹窗
+                await check_risk_control_dialogs(page, keyword)
 
-                log_time("步骤 1 - 导航到搜索结果页...")
-                # 使用 'q' 参数构建正确的搜索URL，并进行URL编码
-                params = {"q": keyword}
-                search_url = f"https://www.goofish.com/search?{urlencode(params)}"
-                log_time(f"目标URL: {search_url}")
+                # 关闭广告弹窗
+                await close_ad_popup(page)
 
-                # 先监听搜索接口响应，再执行导航，避免错过首次请求
-                async with page.expect_response(
-                    is_search_results_response, timeout=30000
-                ) as initial_response_info:
-                    await page.goto(
-                        search_url, wait_until="domcontentloaded", timeout=60000
-                    )
-                if _is_login_url(page.url):
-                    raise LoginRequiredError(
-                        f"Login required: redirected to {page.url} (cookies/state likely expired)"
-                    )
-
-                # 捕获初始搜索的API数据
-                initial_response = await initial_response_info.value
-
-                # 等待页面加载出关键筛选元素，以确认已成功进入搜索结果页
-                try:
-                    await page.wait_for_selector("text=新发布", timeout=15000)
-                except PlaywrightTimeoutError as e:
-                    if _is_login_url(page.url):
-                        raise LoginRequiredError(
-                            f"Login required: redirected to {page.url} (cookies/state likely expired)"
-                        ) from e
-                    raise
-
-                # 模拟真实用户行为：页面加载后的初始停留和浏览
-                log_time("[反爬] 模拟用户查看页面...")
-                await random_sleep(1, 3)
-
-                # --- 新增：检查是否存在验证弹窗 ---
-                baxia_dialog = page.locator("div.baxia-dialog-mask")
-                middleware_widget = page.locator("div.J_MIDDLEWARE_FRAME_WIDGET")
-                try:
-                    # 等待弹窗在2秒内出现。如果出现，则执行块内代码。
-                    await baxia_dialog.wait_for(state="visible", timeout=2000)
-                    print(
-                        "\n==================== CRITICAL BLOCK DETECTED ===================="
-                    )
-                    print("检测到闲鱼反爬虫验证弹窗 (baxia-dialog)，无法继续操作。")
-                    print("这通常是因为操作过于频繁或被识别为机器人。")
-                    print("建议：")
-                    print("1. 停止脚本一段时间再试。")
-                    print(
-                        "2. (推荐) 在 .env 文件中设置 RUN_HEADLESS=false，以非无头模式运行，这有助于绕过检测。"
-                    )
-                    print(f"任务 '{keyword}' 将在此处中止。")
-                    print(
-                        "==================================================================="
-                    )
-                    raise RiskControlError("baxia-dialog")
-                except PlaywrightTimeoutError:
-                    # 2秒内弹窗未出现，这是正常情况，继续执行
-                    pass
-
-                # 检查是否有J_MIDDLEWARE_FRAME_WIDGET覆盖层
-                try:
-                    await middleware_widget.wait_for(state="visible", timeout=2000)
-                    print(
-                        "\n==================== CRITICAL BLOCK DETECTED ===================="
-                    )
-                    print(
-                        "检测到闲鱼反爬虫验证弹窗 (J_MIDDLEWARE_FRAME_WIDGET)，无法继续操作。"
-                    )
-                    print("这通常是因为操作过于频繁或被识别为机器人。")
-                    print("建议：")
-                    print("1. 停止脚本一段时间再试。")
-                    print("2. (推荐) 更新登录状态文件，确保登录状态有效。")
-                    print("3. 降低任务执行频率，避免被识别为机器人。")
-                    print(f"任务 '{keyword}' 将在此处中止。")
-                    print(
-                        "==================================================================="
-                    )
-                    raise RiskControlError("J_MIDDLEWARE_FRAME_WIDGET")
-                except PlaywrightTimeoutError:
-                    # 2秒内弹窗未出现，这是正常情况，继续执行
-                    pass
-                # --- 结束新增 ---
-
-                try:
-                    await page.click("div[class*='closeIconBg']", timeout=3000)
-                    print("LOG: 已关闭广告弹窗。")
-                except PlaywrightTimeoutError:
-                    print("LOG: 未检测到广告弹窗。")
-
-                final_response = None
-                log_time("步骤 2 - 应用筛选条件...")
-                if new_publish_option:
-                    try:
-                        await page.click("text=新发布")
-                        await random_sleep(1, 2)  # 原来是 (1.5, 2.5)
-                        async with page.expect_response(
-                            is_search_results_response, timeout=20000
-                        ) as response_info:
-                            await page.click(f"text={new_publish_option}")
-                            # --- 修改: 增加排序后的等待时间 ---
-                            await random_sleep(2, 4)  # 原来是 (3, 5)
-                        final_response = await response_info.value
-                    except PlaywrightTimeoutError:
-                        log_time(
-                            f"新发布筛选 '{new_publish_option}' 请求超时，继续执行。"
-                        )
-                    except Exception as e:
-                        print(f"LOG: 应用新发布筛选失败: {e}")
-
-                if personal_only:
-                    async with page.expect_response(
-                        is_search_results_response, timeout=20000
-                    ) as response_info:
-                        await page.click("text=个人闲置")
-                        # --- 修改: 将固定等待改为随机等待，并加长 ---
-                        await random_sleep(2, 4)  # 原来是 asyncio.sleep(5)
-                    final_response = await response_info.value
-
-                if free_shipping:
-                    try:
-                        async with page.expect_response(
-                            is_search_results_response, timeout=20000
-                        ) as response_info:
-                            await page.click("text=包邮")
-                            await random_sleep(2, 4)
-                        final_response = await response_info.value
-                    except PlaywrightTimeoutError:
-                        log_time("包邮筛选请求超时，继续执行。")
-                    except Exception as e:
-                        print(f"LOG: 应用包邮筛选失败: {e}")
-
-                if region_filter:
-                    try:
-                        area_trigger = page.get_by_text("区域", exact=True)
-                        if await area_trigger.count():
-                            await area_trigger.first.click()
-                            await random_sleep(1.5, 2)
-                            popover_candidates = page.locator("div.ant-popover")
-                            popover = popover_candidates.filter(
-                                has=page.locator(
-                                    ".areaWrap--FaZHsn8E, [class*='areaWrap']"
-                                )
-                            ).last
-                            if not await popover.count():
-                                popover = popover_candidates.filter(
-                                    has=page.get_by_text("重新定位")
-                                ).last
-                            if not await popover.count():
-                                popover = popover_candidates.filter(
-                                    has=page.get_by_text("查看")
-                                ).last
-                            if not await popover.count():
-                                print("LOG: 未找到区域弹窗，跳过区域筛选。")
-                                raise PlaywrightTimeoutError("region-popover-not-found")
-                            await popover.wait_for(state="visible", timeout=5000)
-
-                            # 列表容器：第一层 children 即省/市/区三列，不再强依赖具体类名，提升鲁棒性
-                            area_wrap = popover.locator(
-                                ".areaWrap--FaZHsn8E, [class*='areaWrap']"
-                            ).first
-                            await area_wrap.wait_for(state="visible", timeout=3000)
-                            columns = area_wrap.locator(":scope > div")
-                            col_prov = columns.nth(0)
-                            col_city = columns.nth(1)
-                            col_dist = columns.nth(2)
-
-                            region_parts = [
-                                p.strip() for p in region_filter.split("/") if p.strip()
-                            ]
-
-                            async def _click_in_column(
-                                column_locator, text_value: str, desc: str
-                            ) -> None:
-                                option = column_locator.locator(
-                                    ".provItem--QAdOx8nD", has_text=text_value
-                                ).first
-                                if await option.count():
-                                    await option.click()
-                                    await random_sleep(1.5, 2)
-                                    try:
-                                        await option.wait_for(
-                                            state="attached", timeout=1500
-                                        )
-                                        await option.wait_for(
-                                            state="visible", timeout=1500
-                                        )
-                                    except PlaywrightTimeoutError:
-                                        pass
-                                else:
-                                    print(f"LOG: 未找到{desc} '{text_value}'，跳过。")
-
-                            if len(region_parts) >= 1:
-                                await _click_in_column(
-                                    col_prov, region_parts[0], "省份"
-                                )
-                                await random_sleep(1, 2)
-                            if len(region_parts) >= 2:
-                                await _click_in_column(
-                                    col_city, region_parts[1], "城市"
-                                )
-                                await random_sleep(1, 2)
-                            if len(region_parts) >= 3:
-                                await _click_in_column(
-                                    col_dist, region_parts[2], "区/县"
-                                )
-                                await random_sleep(1, 2)
-
-                            search_btn = popover.locator(
-                                "div.searchBtn--Ic6RKcAb"
-                            ).first
-                            if await search_btn.count():
-                                try:
-                                    async with page.expect_response(
-                                        is_search_results_response,
-                                        timeout=20000,
-                                    ) as response_info:
-                                        await search_btn.click()
-                                        await random_sleep(2, 3)
-                                    final_response = await response_info.value
-                                except PlaywrightTimeoutError:
-                                    log_time("区域筛选提交超时，继续执行。")
-                            else:
-                                print(
-                                    "LOG: 未找到区域弹窗的“查看XX件宝贝”按钮，跳过提交。"
-                                )
-                        else:
-                            print("LOG: 未找到区域筛选触发器。")
-                    except PlaywrightTimeoutError:
-                        log_time(f"区域筛选 '{region_filter}' 请求超时，继续执行。")
-                    except Exception as e:
-                        print(f"LOG: 应用区域筛选 '{region_filter}' 失败: {e}")
-
-                if min_price or max_price:
-                    price_container = page.locator(
-                        'div[class*="search-price-input-container"]'
-                    ).first
-                    if await price_container.is_visible():
-                        if min_price:
-                            await price_container.get_by_placeholder("¥").first.fill(
-                                min_price
-                            )
-                            # --- 修改: 将固定等待改为随机等待 ---
-                            await random_sleep(1, 2.5)  # 原来是 asyncio.sleep(5)
-                        if max_price:
-                            await (
-                                price_container.get_by_placeholder("¥")
-                                .nth(1)
-                                .fill(max_price)
-                            )
-                            # --- 修改: 将固定等待改为随机等待 ---
-                            await random_sleep(1, 2.5)  # 原来是 asyncio.sleep(5)
-
-                        async with page.expect_response(
-                            is_search_results_response, timeout=20000
-                        ) as response_info:
-                            await page.keyboard.press("Tab")
-                            # --- 修改: 增加确认价格后的等待时间 ---
-                            await random_sleep(2, 4)  # 原来是 asyncio.sleep(5)
-                        final_response = await response_info.value
-                    else:
-                        print("LOG: 警告 - 未找到价格输入容器。")
-
-                log_time("所有筛选已完成，开始处理商品列表...")
+                # 步骤 2 - 应用所有筛选条件（含选择器健康检查）
+                final_response = await apply_all_filters(
+                    page,
+                    keyword=keyword,
+                    new_publish_option=new_publish_option,
+                    personal_only=personal_only,
+                    free_shipping=free_shipping,
+                    region_filter=region_filter,
+                    min_price=min_price,
+                    max_price=max_price,
+                    response_matcher=is_search_results_response,
+                )
 
                 current_response = (
                     final_response
@@ -970,6 +723,7 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
 
                         log_time(
                             f"[页内进度 {i}/{total_items_on_page}] 发现新商品，获取详情: {item_data['商品标题'][:30]}..."
+                            f"| 发布：{item_data.get('发布时间', '未知')} | 价格：{item_data.get('当前售价', '未知')} | 链接：{item_data['商品链接']}"
                         )
                         # --- 修改: 访问详情页前的等待时间，模拟用户在列表页上看了一会儿 ---
                         await random_sleep(2, 4)  # 原来是 (2, 4)
@@ -999,6 +753,7 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
                                     print(
                                         "检测到闲鱼反爬虫验证 (FAIL_SYS_USER_VALIDATE)，程序将终止。"
                                     )
+                                    await save_screenshot(detail_page, "captcha_validation", keyword)
                                     long_sleep_duration = random.randint(3, 60)
                                     print(
                                         f"为避免账户风险，将执行一次长时间休眠 ({long_sleep_duration} 秒) 后再退出..."
@@ -1009,6 +764,24 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
                                         "==================================================================="
                                     )
                                     raise RiskControlError("FAIL_SYS_USER_VALIDATE")
+
+                                # 🔥 第一时间执行购买流程（主要目标）
+                                if purchase_lock_enabled:
+                                    if max_purchase_lock is not None and locked_item_count >= max_purchase_lock:
+                                        print(f"LOG: 已达最大锁单数量({max_purchase_lock})，停止任务。")
+                                        stop_scraping = True
+                                        break
+                                    purchase_locked = await execute_purchase_flow(
+                                        detail_page,
+                                        keyword=keyword,
+                                        item_title=item_data.get("商品标题", ""),
+                                    )
+                                else:
+                                    purchase_locked = None
+
+                                # 购买完成后立即关闭详情页，释放资源去处理下一个
+                                await detail_page.close()
+                                detail_page = None  # 防止 finally 重复关闭
 
                                 # 解析商品详情数据并更新 item_data
                                 item_do = await safe_get(
@@ -1083,6 +856,11 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
                                     "本商品价格位置", {}
                                 )
 
+                                final_record["_purchase_locked"] = purchase_locked is not None
+                                if purchase_locked:
+                                    final_record["_purchase_locked_at"] = purchase_locked
+                                    locked_item_count += 1
+
                                 analysis_dispatcher.submit(
                                     ItemAnalysisJob(
                                         keyword=keyword,
@@ -1107,10 +885,7 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
                                 )
 
                                 # --- 修改: 增加单个商品处理后的主要延迟 ---
-                                log_time(
-                                    "[反爬] 执行一次主要的随机延迟以模拟用户浏览间隔..."
-                                )
-                                await random_sleep(5, 10)
+                                await random_sleep(1, 2)
                             else:
                                 print(
                                     f"   错误: 获取商品详情API响应失败，状态码: {detail_response.status}"
@@ -1132,9 +907,9 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
                         except Exception as e:
                             print(f"   错误: 处理商品详情时发生未知错误: {e}")
                         finally:
-                            await detail_page.close()
-                            # --- 修改: 增加关闭页面后的短暂整理时间 ---
-                            await random_sleep(2, 4)  # 原来是 (1, 2.5)
+                            if detail_page is not None:
+                                await detail_page.close()
+                            await random_sleep(1, 2)
 
                     # --- 新增: 在处理完一页所有商品后，翻页前，增加一个更长的“休息”时间 ---
                     if not stop_scraping and page_num < max_pages:
@@ -1156,7 +931,7 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
             except Exception as e:
                 if type(e).__name__ == "TargetClosedError":
                     log_time("浏览器已关闭，忽略后续异常（可能是任务被停止）。")
-                    return processed_item_count
+                    return processed_item_count, locked_item_count
                 if "passport.goofish.com" in str(e):
                     raise LoginRequiredError(
                         f"Login required: redirected to passport flow ({e})"
@@ -1173,9 +948,10 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
                     input("按回车键关闭浏览器...")
                 await browser.close()
 
-        return processed_item_count
+        return processed_item_count, locked_item_count
 
     processed_item_count = 0
+    locked_item_count = 0
     attempt_limit = max(
         rotation_settings["account_retry_limit"],
         rotation_settings["proxy_retry_limit"],
@@ -1262,7 +1038,9 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
             print(f"IP 轮换：使用代理 {proxy_server}")
 
         try:
-            processed_item_count += await _run_scrape_attempt(state_path, proxy_server)
+            items, locked = await _run_scrape_attempt(state_path, proxy_server)
+            processed_item_count += items
+            locked_item_count += locked
             last_error = ""
             FAILURE_GUARD.record_success(task_name_for_guard)
             break
@@ -1283,6 +1061,23 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
 
     if last_error:
         await _notify_task_failure(task_config, last_error, cookie_path=last_state_path)
+
+    # 任务完成后检查结果，异常情况通过 Ntfy 告警
+    task_name = task_config.get("task_name", "未命名任务")
+    keyword = task_config.get("keyword", "")
+    if not last_error:
+        alert_lines = []
+        if processed_item_count == 0:
+            alert_lines.append(f"⚠️ 0 个商品被处理")
+        if locked_item_count == 0:
+            alert_lines.append(f"⚠️ 0 个商品锁单成功")
+        if alert_lines:
+            await _send_ntfy_alert(
+                f"[任务告警] {task_name}",
+                f"任务: {task_name}\n关键词: {keyword}\n"
+                + "\n".join(alert_lines)
+                + f"\n处理商品数: {processed_item_count}\n锁单数: {locked_item_count}",
+            )
 
     # 清理任务图片目录
     cleanup_task_images(task_config.get("task_name", "default"))
